@@ -1,0 +1,78 @@
+name: Flux simulator check
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: macos-26
+    timeout-minutes: 12
+    steps:
+      - name: Inspect installed watchOS and boot one watch
+        shell: bash
+        run: |
+          mkdir -p report
+          python3 -u - <<'PY' 2>&1 | tee report/flux-simulator.txt
+          import os, json, pathlib, re, subprocess
+          from pathlib import Path
+          def sim(*args, timeout=90):
+              return subprocess.run(['xcrun','simctl',*args], capture_output=True, text=True, timeout=timeout)
+          def scan(root):
+              root = Path(root)
+              print('SCAN', root)
+              if not root.is_dir():
+                  print('NOT ACCESSIBLE'); return 0
+              hits=0; errors=[]; total=0
+              for base, dirs, files in os.walk(root, onerror=lambda e: errors.append(str(e)), followlinks=False):
+                  for name in dirs+files:
+                      total+=1
+                      if re.search(r'kapacitor|(?:^|[_.-])flux(?:$|[_.-])|facesupport|argon', name, re.I):
+                          print('MATCH', Path(base)/name)
+                          hits+=1
+              print('SCAN END', 'entries=',total,'matches=',hits,'errors=',len(errors))
+              for e in errors[:20]: print('ERROR',e)
+              return hits
+          result=sim('list','-j')
+          if result.returncode: raise RuntimeError(result.stderr)
+          data=json.loads(result.stdout)
+          runtimes=[r for r in data['runtimes'] if 'watchOS' in r.get('identifier','') and r.get('isAvailable',False)]
+          runtimes.sort(key=lambda r: tuple(int(x) for x in re.findall(r'\d+',r.get('version','0'))),reverse=True)
+          print('AVAILABLE WATCH RUNTIMES',json.dumps(runtimes,indent=2))
+          roots=set()
+          for r in runtimes:
+              for key in ('runtimeRoot','bundlePath'):
+                  p=r.get(key)
+                  if p:
+                      p=Path(p)
+                      if key=='bundlePath': p=p/'Contents/Resources/RuntimeRoot'
+                      if p.is_dir(): roots.add(p.resolve())
+          for p in Path('/Library/Developer/CoreSimulator/Volumes').glob('*/Library/Developer/CoreSimulator/Profiles/Runtimes/watchOS*.simruntime/Contents/Resources/RuntimeRoot'):
+              if p.is_dir(): roots.add(p.resolve())
+          if not roots: print('NO MOUNTED RUNTIME ROOT FOUND')
+          for root in sorted(roots): scan(root)
+          chosen=None
+          for r in runtimes:
+              devices=[d for d in data['devices'].get(r['identifier'],[]) if d.get('isAvailable',False)]
+              devices.sort(key=lambda d: ('Series' in d['name'], '46mm' in d['name']),reverse=True)
+              if devices:
+                  chosen=devices[0]; break
+          if not chosen: print('NO AVAILABLE WATCH DEVICE'); raise SystemExit(0)
+          udid=chosen['udid']; print('SELECTED',json.dumps(chosen))
+          try:
+              if chosen['state']!='Booted':
+                  r=sim('boot',udid); print('BOOT',r.returncode,r.stdout,r.stderr)
+              r=sim('bootstatus',udid,'-b',timeout=240); print('BOOTSTATUS',r.returncode,r.stdout,r.stderr)
+              if r.returncode==0:
+                  r=sim('io',udid,'screenshot','report/watch.png'); print('SCREENSHOT',r.returncode,r.stderr)
+          except subprocess.TimeoutExpired as e: print('BOOT TIMEOUT',e)
+          device_data=Path(chosen.get('dataPath') or Path.home()/'Library/Developer/CoreSimulator/Devices'/udid/'data')
+          scan(device_data)
+          print('END: names only; absent matches do not prove absence inside a binary or remote asset.')
+          PY
+      - name: Upload diagnostic report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: flux-simulator-report
+          path: report/
+          retention-days: 7
