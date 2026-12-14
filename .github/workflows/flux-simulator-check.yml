@@ -1,3 +1,67 @@
+name: Flux simulator import
+"on":
+  workflow_dispatch: {}
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: macos-26-intel
+    timeout-minutes: 18
+    steps:
+      - name: Boot and inspect watchOS
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p report
+          python3 -u - <<'PY' | tee report/device.txt
+          import json, os, re, subprocess
+          from pathlib import Path
+          data=json.loads(subprocess.check_output(['xcrun','simctl','list','-j']))
+          rs=sorted((r for r in data['runtimes'] if r.get('isAvailable') and 'watchOS' in r['identifier']),key=lambda r: tuple(map(int,r['version'].split('.'))),reverse=True)
+          chosen=None
+          for r in rs:
+              ds=[d for d in data['devices'].get(r['identifier'],[]) if d.get('isAvailable')]
+              ds.sort(key=lambda d: ('Series 11 (46mm)' in d['name'], '46mm' in d['name']),reverse=True)
+              if ds:
+                  chosen=(r,ds[0]); break
+          if not chosen: raise SystemExit('No watchOS simulator available')
+          r,d=chosen
+          print('SELECTED',r['version'],d)
+          with open(os.environ['GITHUB_ENV'],'a') as f:
+              for key,value in {'WATCH_UDID':d['udid'],'WATCH_DATA':d['dataPath'],'WATCH_ROOT':r.get('runtimeRoot') or str(Path(r['bundlePath'])/'Contents/Resources/RuntimeRoot'),'WATCH_VERSION':r['version']}.items():
+                  f.write(f'{key}={value}\n')
+          PY
+      - name: Start simulator
+        shell: bash
+        run: |
+          set -euo pipefail
+          xcrun simctl boot "$WATCH_UDID" || true
+          xcrun simctl bootstatus "$WATCH_UDID" -b 2>&1 | tee report/boot.txt
+          xcrun simctl io "$WATCH_UDID" screenshot report/before.png
+      - name: Build and import official Flux configuration
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p FluxProbe.app
+          curl --fail --location --retry 2 --max-time 60 'https://www.apple.com/v/product-red/ab/watchfaces/flux.watchface' -o FluxProbe.app/flux.watchface
+          python3 - <<'PY' | tee report/preset.txt
+          import zipfile,json,plistlib
+          from pathlib import Path
+          app=Path('FluxProbe.app')
+          with zipfile.ZipFile(app/'flux.watchface') as z:
+              assert z.testzip() is None
+              d=json.loads(z.read('face.json'))
+              assert d['bundle id']=='com.apple.NTKKapacitorFaceBundle',d
+              print(json.dumps(d,indent=2))
+          plist={'CFBundleIdentifier':'org.fluxresearch.probe','CFBundleExecutable':'FluxProbe','CFBundleName':'FluxProbe','CFBundleDisplayName':'FluxProbe','CFBundlePackageType':'APPL','CFBundleVersion':'1','CFBundleShortVersionString':'1.0','CFBundleInfoDictionaryVersion':'6.0','CFBundleSupportedPlatforms':['WatchSimulator'],'UIDeviceFamily':[4],'MinimumOSVersion':'26.0','WKApplication':True,'WKWatchOnly':True}
+          (app/'Info.plist').write_bytes(plistlib.dumps(plist))
+          PY
+          cat > FluxProbe.swift <<'SWIFT'
+          import SwiftUI
+          import ClockKit
+          import Foundation
+          @main struct FluxProbe: App {
+              var body: some Scene { WindowGroup { ImportView() } }
           }
           struct ImportView: View {
               @State private var started = false
